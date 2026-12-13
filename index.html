@@ -499,16 +499,17 @@ const REGION_PRESETS = {
     nsg: 'symtex-cin-west-nsg'
   },
   // South India (Chennai) + India South Central (Hyderabad): D2s_v3 capacity
-  // confirmed 2026-08-12; golden snapshot cross-region-copied per region.
+  // confirmed 2026-08-12; golden snapshot (BrightHousde53781, 2026-12-13)
+  // cross-region-copied per region. Keep in step with config.yaml common.azure.
   southindia: {
     location: 'southindia',
-    snapshot: 'VR19Capital-Live129007-snap-20260812-south',
+    snapshot: 'BrightHousde53781-snap-20261213-south',
     subnetId: '/subscriptions/6e3b74b4-7f98-4329-9836-34690746ef53/resourceGroups/SYMTEX-CIN-RG/providers/Microsoft.Network/virtualNetworks/symtex-cin-south-vnet/subnets/default',
     nsg: 'symtex-cin-south-nsg'
   },
   indiasouthcentral: {
     location: 'indiasouthcentral',
-    snapshot: 'VR19Capital-Live129007-snap-20260812',
+    snapshot: 'BrightHousde53781-snap-20261213-hyd',
     subnetId: '/subscriptions/6e3b74b4-7f98-4329-9836-34690746ef53/resourceGroups/SYMTEX-CIN-RG/providers/Microsoft.Network/virtualNetworks/symtex-cin-hyd-vnet/subnets/default',
     nsg: 'symtex-cin-hyd-nsg'
   }
