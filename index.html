@@ -552,6 +552,8 @@ const BROKERS = {
                  extra: { key: 'PLATFORMAPI_BROKER', label: 'Broker company', def: 'UNICKON' },
                  lots: { key: 'PLATFORMAPI_ORDER_LOTS', ph: 'Blank uses notional sizing' },
                  maxLots: { key: 'PLATFORMAPI_MAX_ORDER_LOTS' } },
+  aone:        { label: 'AOne',         user: 'AONE_LOGIN', userLabel: 'Login', pass: 'AONE_PASSWORD',
+                 lots: { key: 'AONE_ORDER_LOTS', ph: 'Blank uses notional sizing' } },
 };
 
 let doc = null, sha = null, vmsNode = null, dirty = false, lastCommit = '', tokenBad = '';

@@ -53,7 +53,7 @@ The Add/Edit form's **Order broker** dropdown picks how the VM's trading app pla
 - **MetaTrader 5** (default) — the classic flow: writes the per-VM `mt5:` block
   (login / password / server) and the provisioner performs the one-time MT5 terminal login.
 - **Any other broker** (SU Exch, P3 Exch, Builcon Pro, GM Global, Anchor Alpha, Ocean Exch,
-  Money Plant, PlatformAPI) — an HTTP broker the app selects via the `ORDER_BROKER` env var.
+  Money Plant, PlatformAPI, AOne) — an HTTP broker the app selects via the `ORDER_BROKER` env var.
   The form swaps to that broker's fields (username/account + password, plus a server/company
   field where the broker has one, prefilled with its usual value: `su`, `p3`, `UNICKON`), and
   writes them as env vars (`env.ORDER_BROKER`, `env.<PREFIX>_USERNAME`, `env.<PREFIX>_PASSWORD`,
