@@ -90,6 +90,30 @@ the next scheduled GitHub Actions run reads the updated file.
 This repo contains **no credentials**. Access to the private fleet repo is entirely controlled by
 the token each operator supplies.
 
+## Trading settings
+**⋯ → Trading settings** edits an account's trading settings (order size, symbols, auto-exit) while
+its VM is off. They are saved to the Azure container Market Watch already uses (`agent-settings`,
+one `{broker}__{server}__{login}.json` per account). Market Watch sends that file to the VM's app
+when the app connects, so nothing changes in Market Watch or the app.
+
+- **Only while the VM is off.** Once a VM is connected, Market Watch writes the app's live settings
+  back over the file, so saving is blocked for running VMs. Change those in Market Watch.
+- **New accounts** start from a copy of another account. The Kite ID, symbol map and (for another
+  broker or server) symbol style are not copied.
+- **MT5 and PlatformAPI** accounts can be set up before their first start. Other brokers need to
+  have connected to Market Watch once, because their file name depends on the broker's login reply.
+- If the app connects before the broker login has finished, Market Watch looks up the wrong account
+  and the settings are not applied on that connection.
+
+One-time setup, on the storage account Market Watch uses:
+1. **Resource sharing (CORS)** → Blob service: origin `https://baid86.github.io`, methods `GET` and
+   `PUT`, allowed headers `*`, exposed headers `*`, max age `3600`.
+2. **Containers → agent-settings → Shared access tokens**: permissions Read, Create, Write and List
+   only, HTTPS only, with an expiry date. Generate, and copy the **Blob SAS URL**.
+3. Paste it into the panel. It stays in that browser's `localStorage`; repeat per device.
+
+The link is a password for every account's trading settings. Never commit it here.
+
 ## One-time token setup
 1. <https://github.com/settings/personal-access-tokens/new>
 2. Resource owner `baid86`; Repository access → **Only select repositories** → `symtex-cin-trading-vm`

@@ -237,6 +237,11 @@
                  font-weight:600; font-size:14px; cursor:pointer; }
   .menu button:hover, .menu button:focus-visible { background:var(--sunk); outline:none; }
   .menu button.danger { color:var(--stop); }
+  .chk { display:flex; align-items:center; gap:10px; font-weight:600; }
+  .hint { margin:5px 0 0; font-size:13px; color:var(--muted); }
+  .st-note { margin:14px 0 0; padding:10px 12px; border-radius:8px; background:var(--pre-soft); }
+  .st-note.bad { background:var(--stop-soft); }
+  .stage { display:grid; grid-template-columns:1fr 1fr 1fr auto; gap:8px; align-items:end; margin-bottom:8px; }
   .menu small { display:block; font-weight:400; color:var(--muted); font-size:12px; }
 
   @media (prefers-reduced-motion: reduce) {
@@ -395,6 +400,7 @@
 <!-- ROW MENU -->
 <div class="menu" id="rowMenu" popover role="menu">
   <button type="button" role="menuitem" data-act="edit">Edit</button>
+  <button type="button" role="menuitem" data-act="settings">Trading settings<small>Applied when the VM next starts</small></button>
   <button type="button" role="menuitem" class="danger" data-act="remove">Remove<small>Delete the VM and take it off this list</small></button>
 </div>
 
@@ -456,6 +462,39 @@
       <p id="edHint"></p>
       <button type="button" class="btn" id="cancelEdit">Cancel</button>
       <button type="submit" class="btn btn-go" id="formSubmit">Add and save</button>
+    </div>
+  </form>
+</dialog>
+
+<!-- TRADING SETTINGS (saved to Azure storage, applied by Market Watch when the VM connects) -->
+<dialog class="editor" id="setDlg" aria-labelledby="setTitle">
+  <form id="setForm" novalidate>
+    <div class="ed-head">
+      <h2 id="setTitle">Trading settings</h2>
+      <span class="grow"></span>
+      <button type="button" class="btn btn-ghost btn-icon" id="setClose" aria-label="Close">
+        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+      </button>
+    </div>
+    <div class="ed-body">
+      <p class="st-note" id="setNote" role="status"></p>
+      <div id="sasBox" hidden>
+        <h3>Connect Azure storage</h3>
+        <p>Paste the access link (Blob SAS URL) for the <code>agent-settings</code> container. It needs Read, Create, Write and List. It is stored only in this browser, so never put it in this page's code.</p>
+        <label class="f" for="sasIn">Access link</label>
+        <input id="sasIn" type="password" autocomplete="off" placeholder="https://….blob.core.windows.net/agent-settings?…">
+        <p style="margin-top:12px"><button type="button" class="btn btn-go" id="sasSave">Connect storage</button></p>
+      </div>
+      <div id="setBody" hidden>
+        <div style="margin-top:16px"><label class="f" for="setCopy">Copy settings from</label><select id="setCopy"></select>
+          <p class="hint" id="setCopyHint"></p></div>
+        <div id="setFields"></div>
+      </div>
+    </div>
+    <div class="ed-foot">
+      <p><button type="button" class="btn btn-ghost btn-sm" id="sasForget" hidden>Disconnect storage</button></p>
+      <button type="button" class="btn" id="setCancel">Cancel</button>
+      <button type="submit" class="btn btn-go" id="setSave" disabled>Save settings</button>
     </div>
   </form>
 </dialog>
@@ -1189,6 +1228,248 @@ async function deleteVm(i){
   if(await save()) log(`${name?`Deleting ${esc(name)} has started, and it`:'The VM'} was removed from config.yaml (commit ${lastCommit}). ${name?runsLink:''}`,'ok');
 }
 
+// ---------- trading settings ----------
+// One JSON file per trading account in Market Watch's `agent-settings` container,
+// named {broker}__{server}__{login}.json (market_trader/backend/agent_store.py).
+// Market Watch pushes that file to the VM's app when the app connects, then, from
+// about 5 minutes on, writes the app's live settings back over it. So a file can
+// only usefully be edited while the VM is NOT running.
+// Access is a container SAS link kept in localStorage, like the GitHub token.
+const SAS_KEY='azsettings';
+const sasUrl = () => { try{ return new URL(localStorage.getItem(SAS_KEY)); }catch{ return null; } };
+function parseSas(text){
+  let u; try{ u=new URL(text.trim()); }catch{ throw Error("That isn't a link. Paste the whole Blob SAS URL."); }
+  const local=['127.0.0.1','localhost'].includes(u.hostname);
+  if(!local && !(u.protocol==='https:' && u.hostname.endsWith('.blob.core.windows.net'))) throw Error('The link must start with https:// and be on blob.core.windows.net.');
+  if(!u.pathname.replace(/\/+$/,'').slice(1)) throw Error('This link is for the whole storage account. Create one for the agent-settings container only.');
+  const q=u.searchParams, sp=q.get('sp')||'';
+  if(!q.get('sig')) throw Error('The link has no signature. Copy the Blob SAS URL, not the plain container URL.');
+  if(q.get('sr')!=='c') throw Error('The link must be for the container, not a single file.');
+  if(![...'rcwl'].every(c=>sp.includes(c))) throw Error('The link needs Read, Create, Write and List permissions.');
+  if(q.get('se') && new Date(q.get('se'))<new Date()) throw Error('This link has expired. Create a new one.');
+  return u;
+}
+async function az(name, opt={}, query=''){
+  const u=sasUrl(); if(!u) throw Error('Azure storage is not connected.');
+  const url=u.origin+u.pathname.replace(/\/+$/,'')+(name?'/'+encodeURIComponent(name):'')+u.search+query;
+  let res; try{ res=await fetch(url,{cache:'no-store',...opt}); }
+  catch{ throw Error('Could not reach Azure storage. Check your connection, and that the storage account allows this site (CORS).'); }
+  if(res.status===403 || res.status===401) throw Error('Azure refused the access link. It may have expired or lack a permission.');
+  return res;
+}
+async function listSettings(){
+  const out=[]; let marker='';
+  do{
+    const res=await az('',{},'&restype=container&comp=list'+(marker?'&marker='+encodeURIComponent(marker):''));
+    if(!res.ok) throw Error('Azure could not list the saved settings ('+res.status+').');
+    const x=new DOMParser().parseFromString(await res.text(),'application/xml');
+    for(const b of x.querySelectorAll('Blob')){
+      const name=b.querySelector('Name').textContent, m=/^(.+?)__(.+)__(.+)\.json$/.exec(name);
+      if(m) out.push({name, broker:m[1], server:m[2], login:m[3], etag:b.querySelector('Etag')?.textContent||''});
+    }
+    marker=x.querySelector('NextMarker')?.textContent||'';
+  }while(marker);
+  return out;
+}
+async function readSettings(f){
+  const res=await az(f.name,f.etag?{headers:{'If-Match':quoted(f.etag)}}:{});
+  if(res.status===412) throw Error('These settings changed a moment ago. Close this panel and open it again.');
+  if(!res.ok) throw Error('Azure could not open the saved settings ('+res.status+').');
+  const rec=await res.json();
+  if(!rec || typeof rec.settings!=='object' || !rec.settings) throw Error('The saved settings file is not in the expected format.');
+  return rec;
+}
+const quoted = e => e.startsWith('"') ? e : `"${e}"`;
+// The account as the VM's app will report it. Only MT5 and PlatformAPI echo back
+// exactly what config.yaml says; the others take part of it from the broker's
+// login reply, so their file name is only known once Market Watch has made it.
+function accountOf(it){
+  const broker=brokerOf(it), login=String(brokerLogin(it)).trim();
+  const server=String(broker==='mt5'?fld(it,'mt5.server'):broker==='platformapi'?fld(it,'env.PLATFORMAPI_BROKER'):'').trim();
+  return {broker,login,server};
+}
+function findFile(files,a){
+  const same=(x,y)=>x.toLowerCase()===y.toLowerCase();
+  const hits=files.filter(f=>f.broker===a.broker && same(f.login,a.login) && (!a.server || same(f.server,a.server)));
+  return hits.find(f=>f.server===a.server && f.login===a.login) || (hits.length===1?hits[0]:null);
+}
+// k = path in the settings; nul = blank means "no limit" (saved as null).
+const SET_FIELDS = [
+  ['Orders',[
+    {k:'signal_order_lots',l:'Lots per order',h:'0 uses the app default of 2 on MT5.'},
+    {k:'signal_order_notional_inr',l:'Order notional (₹)'},
+    {k:'max_open_positions',l:'Max open positions',h:'0 means unlimited.'},
+    {k:'profit_floor_min',l:'Profit floor min (₹)',neg:1,req:1},
+    {k:'profit_floor_max',l:'Profit floor max (₹)',neg:1},
+    {k:'entry_price_min',l:'Entry price min (₹)',nul:1,h:'Blank means no limit.'},
+    {k:'entry_price_max',l:'Entry price max (₹)',nul:1,h:'Blank means no limit.'},
+    {k:'pyramid_max_repeats',l:'Max legs',h:'0 means unlimited. Used with Repeat until fail.'},
+    {k:'trade_max_volume',l:'Trade max volume',t:'bool'},
+    {k:'repeat_until_fail',l:'Repeat until fail',t:'bool'}]],
+  ['Symbols',[
+    {k:'signal_month',l:'Signal month',t:'sel',o:['JAN','FEB','MAR','APR','MAY','JUN','JUL','AUG','SEP','OCT','NOV','DEC']},
+    {k:'signal_year',l:'Signal year (2 digits)',max:99},
+    {k:'mt5_symbol_suffix_style',l:'MT5 symbol style',t:'sel',mt5:1,o:['auto','q_dash','roman_under','romanq_under','underq_roman','month_suffix','slash','slash_num','month_lot','month_lp','space_month','hyphen_month','hyphen_num','month_q']},
+    {k:'included_symbols',l:'Included symbols',t:'list',h:'Comma-separated. Blank trades everything.'},
+    {k:'excluded_symbols',l:'Excluded symbols',t:'list',h:'Comma-separated. Never traded.'}]],
+  ['Auto-exit',[
+    {k:'exit_rules.enabled',l:'Auto-exit on',t:'bool'},
+    {k:'exit_rules.young_minutes',l:'Min holding time (min)'},
+    {k:'exit_rules.trail_amount',l:'Lock-in profit floor (₹)'},
+    {k:'exit_rules.trail_pct',l:'Max profit giveback (%)',pct:1,max:99},
+    {k:'exit_rules.mature_close_below',l:'Hard profit floor (₹)',h:'0 means off.'},
+    {k:'exit_rules.loss_per_lot',l:'Loss allowance per lot (₹)'},
+    {k:'exit_rules.bands',l:'Profit stages',t:'bands'}]],
+];
+const ALL_FIELDS = SET_FIELDS.flatMap(g=>g[1]);
+const getK=(o,k)=>k.split('.').reduce((x,p)=>x==null?undefined:x[p],o);
+function setK(o,k,v){ const ps=k.split('.'), last=ps.pop(); for(const p of ps) o=(o[p] && typeof o[p]==='object')?o[p]:(o[p]={}); if(v===undefined) delete o[last]; else o[last]=v; }
+const pct = v => +(Number(v)*100).toFixed(4);
+const listOf = v => (Array.isArray(v)?v:String(v||'').split(',')).map(x=>String(x).trim().toUpperCase()).filter(Boolean);
+// What the form shows for a setting, as text ('' = not set).
+function shown(f,s){
+  const v=getK(s,f.k);
+  if(f.t==='bool') return v?'on':'';
+  if(f.t==='list') return listOf(v).join(', ');
+  if(f.t==='bands') return JSON.stringify((Array.isArray(v)?v:[]).map(b=>[String(b.end_minutes??''),String(b.profit_floor??''),b.trail_pct==null?'':String(pct(b.trail_pct))]));
+  return v==null?'':String(f.pct?pct(v):v);
+}
+const stageHtml = ([e,p,g]) => `<div class="stage"><div><label class="f">Ends at (min)<input type="number" value="${esc(e)}"></label></div><div><label class="f">Min profit (₹)<input type="number" value="${esc(p)}"></label></div><div><label class="f">Max giveback (%)<input type="number" value="${esc(g)}"></label></div><button type="button" class="btn btn-sm" data-unstage>Remove</button></div>`;
+const readStages = () => JSON.stringify([...document.querySelectorAll('#stages .stage')].map(r=>[...r.querySelectorAll('input')].map(x=>x.value.trim())));
+function fieldText(f){
+  if(f.t==='bands') return readStages();
+  const el=$('#s-'+f.k.replace('.','-'));
+  return f.t==='bool' ? (el.checked?'on':'') : f.t==='list' ? listOf(el.value).join(', ') : el.value.trim();
+}
+// cur = {name, isNew, etag, rec, base}. base = saved settings the changes go on top of;
+// the form starts from `form` (base, or another account's settings after a copy).
+let cur=null, files=[], setSeq=0;
+function note(msg,bad){ const n=$('#setNote'); n.textContent=msg; n.hidden=!msg; n.classList.toggle('bad',!!bad); }
+function drawFields(form,mt5){
+  $('#setFields').innerHTML=SET_FIELDS.map(([title,fs])=>`<h3>${title}</h3><div class="grid">`+fs.filter(f=>!f.mt5||mt5).map(f=>{
+    const id='s-'+f.k.replace('.','-'), v=shown(f,form), hint=f.h?`<p class="hint">${f.h}</p>`:'';
+    if(f.t==='bool') return `<label class="chk"><input type="checkbox" id="${id}" ${v?'checked':''}>${f.l}</label>`;
+    if(f.t==='sel') return `<div><label class="f" for="${id}">${f.l}</label><select id="${id}">${['',...f.o,...(v&&!f.o.includes(v)?[v]:[])].map(o=>`<option value="${esc(o)}" ${o===v?'selected':''}>${esc(o||'VM default')}</option>`).join('')}</select></div>`;
+    if(f.t==='bands') return `<div class="full"><p class="hint" style="margin:0 0 8px">Profit stages by trade age. A max giveback of 0 turns that limit off.</p><div id="stages">${JSON.parse(v).map(stageHtml).join('')}</div><button type="button" class="btn btn-sm" id="addStage">Add stage</button></div>`;
+    return `<div class="${f.t==='list'?'full':''}"><label class="f" for="${id}">${f.l}</label><input id="${id}" ${f.t==='list'?'':'type="number" step="any"'} value="${esc(v)}">${hint}</div>`;
+  }).join('')+'</div>').join('');
+}
+const BUSY = {running:'is running',starting:'is starting',stopping:'is stopping',deleting:'is being deleted','queued-start':'is queued to start','queued-delete':'is queued to be deleted'};
+const busyWhy = it => { const b=BUSY[statusOf(it)]; return b ? `This VM ${b}, so settings can't be saved here: Market Watch would overwrite them. Change a running VM in Market Watch. If the status is out of date, use Refresh status.` : ''; };
+async function openSettings(i){
+  const it=vmsNode.items[i], seq=++setSeq, a=accountOf(it); cur=null;
+  $('#setTitle').textContent='Settings for '+(fld(it,'name')||'VM');
+  $('#setBody').hidden=true; $('#setSave').disabled=true;
+  $('#sasBox').hidden=!!sasUrl(); $('#sasForget').hidden=!sasUrl();
+  $('#setDlg').dataset.i=i; if(!$('#setDlg').open) $('#setDlg').showModal();
+  if(!sasUrl()) return note('Azure storage is not connected in this browser yet.');
+  note('Loading saved settings…');
+  try{
+    if(!a.login) throw Error('This VM has no login. Add it with Edit first.');
+    files=await listSettings();
+    const f=findFile(files,a);
+    let c;
+    if(f){ const rec=await readSettings(f); c={name:f.name,etag:f.etag,isNew:false,rec,base:rec.settings,form:rec.settings}; }
+    else{
+      if(!a.server) throw Error(`No saved settings for this ${BROKERS[a.broker]?.label||a.broker} account yet. Start the VM once so Market Watch creates them, then edit them here.`);
+      const key=[a.broker,a.server,a.login];
+      c={name:key.join('__')+'.json',isNew:true,base:null,form:null,
+         rec:{settings_key:key.join('::'),order_broker:a.broker,server:a.server,login:a.broker==='mt5'?Number(a.login):a.login,name:'',company:''}};
+    }
+    if(seq!==setSeq) return;
+    cur={...c,it,a};
+    const others=files.filter(x=>x.name!==cur.name).sort((x,y)=>(y.broker===a.broker)-(x.broker===a.broker)||(y.server===a.server)-(x.server===a.server)||x.name.localeCompare(y.name));
+    $('#setCopy').innerHTML=`<option value="">${cur.isNew?'Choose an account…':'Keep this account\'s own settings'}</option>`+others.map(x=>`<option value="${esc(x.name)}">${esc(x.server)} · ${esc(x.login)}</option>`).join('');
+    $('#setCopyHint').textContent=cur.isNew?'This account has no saved settings yet, so start from an account that trades the way you want, then adjust.':'Optional. Fills the form from another account. Nothing changes until you save.';
+    $('#setBody').hidden=false; $('#setFields').innerHTML='';
+    if(cur.form) drawFields(cur.form,a.broker==='mt5');
+    showState();
+  }catch(e){ if(seq===setSeq){ note(e.message,true); $('#sasBox').hidden=!/access link|not connected/.test(e.message); } }
+}
+function showState(){
+  const busy=busyWhy(cur.it), saved=cur.rec.updated_at?`Last saved ${ago(cur.rec.updated_at)}. `:'';
+  if(busy) note(busy,true);
+  else note(cur.form ? saved+'Changes apply when this VM next starts and connects to Market Watch.' : 'No saved settings for this account yet.');
+  $('#setSave').disabled=!!busy||!cur.form;
+}
+// Not carried from one account to another: the Kite login, symbol names and symbol
+// style of one broker would misroute another's orders. Left out, the VM's own apply.
+async function copyFrom(name){
+  const c=cur; if(!name){ c.form=c.base; $('#setFields').innerHTML=''; if(c.form) drawFields(c.form,c.a.broker==='mt5'); return showState(); }
+  $('#setSave').disabled=true; note('Loading…');
+  try{
+    const f=files.find(x=>x.name===name), s=structuredClone((await readSettings(f)).settings);
+    if(cur!==c || $('#setCopy').value!==name) return;
+    for(const k of ['kite_user_id','symbol_map','symbol_map_broker','pyramid_gap_default_seconds','hidden_from_non_admins']) delete s[k];
+    if(f.broker!==c.a.broker || f.server!==c.a.server){ delete s.mt5_symbol_suffix_style; if(c.base&&c.base.mt5_symbol_suffix_style!=null) s.mt5_symbol_suffix_style=c.base.mt5_symbol_suffix_style; }
+    c.form=s; drawFields(s,c.a.broker==='mt5'); showState();
+  }catch(e){ if(cur===c) note(e.message,true); }
+}
+// Form -> settings: only fields whose text changed are rewritten, so everything the
+// form doesn't show (or rounds) is carried over untouched.
+function collect(){
+  const out=structuredClone(cur.form), mt5=cur.a.broker==='mt5';
+  if(cur.base) for(const k of Object.keys(cur.base)) if(!(k in out)) out[k]=structuredClone(cur.base[k]);
+  const num=(t,f)=>{ const n=Number(t); if(t===''||!Number.isFinite(n)) throw Error(`${f.l}: enter a number.`);
+    if(n<0&&!f.neg) throw Error(`${f.l} can't be negative.`); if(f.max!=null&&n>f.max) throw Error(`${f.l} can't be above ${f.max}.`); return n; };
+  for(const f of ALL_FIELDS){
+    if(f.mt5&&!mt5) continue;
+    const t=fieldText(f); if(t===shown(f,cur.form)) continue;
+    let v;
+    if(f.t==='bool') v=t==='on';
+    else if(f.t==='list') v=listOf(t);
+    else if(f.t==='sel') v=t||undefined;
+    else if(f.t==='bands') v=JSON.parse(t).map(([e,p,g])=>({end_minutes:num(e,{l:'Stage end'}),profit_floor:num(p,{l:'Stage min profit',neg:1}),trail_pct:num(g||'0',{l:'Stage giveback',max:99})/100}));
+    else if(t==='') v=f.nul?null:undefined;
+    else v=f.k==='signal_year'?String(num(t,f)).padStart(2,'0'):num(t,f)/(f.pct?100:1);
+    setK(out,f.k,v);
+  }
+  // Market Watch re-sends the file on reconnects; the app only recognises (and
+  // ignores) that repeat when these three are present.
+  if(out.profit_floor_min==null) throw Error('Profit floor min (₹): enter a number.');
+  out.excluded_symbols=listOf(out.excluded_symbols);
+  if(!out.exit_rules||typeof out.exit_rules!=='object') throw Error('These settings have no auto-exit rules. Copy from another account.');
+  if(out.entry_price_min!=null&&out.entry_price_max!=null&&out.entry_price_min>out.entry_price_max) throw Error('Entry price min is above the max, so every signal would be skipped.');
+  return out;
+}
+const pretty = (f,s) => { const v=shown(f,s); if(f.t==='bool') return v?'On':'Off'; if(f.t==='bands') return JSON.parse(v).map(b=>`${b[0]} min: ₹${b[1]}, ${b[2]||0}%`).join('; ')||'none'; return v===''?(f.nul?'no limit':f.t==='list'?'none':'VM default'):v+(f.pct?'%':''); };
+async function saveSettings(e){
+  e.preventDefault(); const c=cur; if(!c||!c.form||$('#setSave').disabled) return;
+  let next; try{ next=collect(); }catch(err){ return note(err.message,true); }
+  const diff=ALL_FIELDS.filter(f=>(!f.mt5||c.a.broker==='mt5')&&(c.isNew||shown(f,next)!==shown(f,c.base)));
+  if(!diff.length) return note('Nothing has changed.');
+  const name=String(fld(c.it,'name'));
+  if(!await ask({title:`Save settings for ${name}?`,ok:'Save settings',
+    body:`<p>${c.isNew?'These will be used':'These changes apply'} when the VM next starts:</p><ul>`+diff.map(f=>`<li>${esc(f.l)}: ${c.isNew?'':esc(pretty(f,c.base))+' → '}<b>${esc(pretty(f,next))}</b></li>`).join('')+'</ul>'})) return;
+  $('#setSave').disabled=true; note('Checking the VM is still off…');
+  try{
+    await loadRuns();   // also re-reads the VM status
+    if(cur!==c) return;
+    const busy=busyWhy(c.it); if(busy) throw Error(busy);
+    note('Saving…');
+    const ist=new Date(Date.now()+19800000).toISOString().replace('Z','+05:30');
+    const res=await az(c.name,{method:'PUT',body:JSON.stringify({...c.rec,updated_at:ist,settings:next}),
+      headers:{'x-ms-blob-type':'BlockBlob','Content-Type':'application/json',...(c.isNew?{'If-None-Match':'*'}:{'If-Match':quoted(c.etag)})}});
+    if(res.status===412||res.status===409) throw Error('Someone else changed these settings since you opened them. Close this panel and open it again.');
+    if(!res.ok) throw Error('Azure did not save the settings ('+res.status+').');
+    $('#setDlg').close(); log(`Settings for ${esc(name)} are saved. They apply when the VM next starts.`,'ok');
+  }catch(err){ if(cur===c){ note(err.message,true); $('#setSave').disabled=!!busyWhy(c.it); } }
+}
+$('#setForm').addEventListener('submit',saveSettings);
+$('#setCopy').addEventListener('change',e=>copyFrom(e.target.value));
+$('#setFields').addEventListener('click',e=>{
+  if(e.target.id==='addStage') $('#stages').insertAdjacentHTML('beforeend',stageHtml(['','0','0']));
+  else if(e.target.closest('[data-unstage]')) e.target.closest('.stage').remove();
+});
+$('#setClose').onclick=$('#setCancel').onclick=()=>$('#setDlg').close();
+$('#setDlg').addEventListener('close',()=>{ setSeq++; cur=null; $('#sasIn').value=''; });
+$('#sasIn').addEventListener('keydown',e=>{ if(e.key==='Enter'){ e.preventDefault(); $('#sasSave').click(); } });
+$('#sasSave').onclick=()=>{
+  try{ const u=parseSas($('#sasIn').value); localStorage.setItem(SAS_KEY,u.href); $('#sasIn').value=''; openSettings(+$('#setDlg').dataset.i); }
+  catch(e){ note(e.message,true); }
+};
+$('#sasForget').onclick=()=>{ localStorage.removeItem(SAS_KEY); openSettings(+$('#setDlg').dataset.i); };
+
 // ---------- row menu ----------
 let menuFor=null, menuClosedAt=0;
 function openMenu(btn,i){
@@ -1205,7 +1486,9 @@ $('#rowMenu').addEventListener('toggle',e=>{ if(e.newState==='closed') menuClose
 $('#rowMenu').addEventListener('click',e=>{
   const b=e.target.closest('button[data-act]'); if(!b) return;
   $('#rowMenu').hidePopover();
-  if(b.dataset.act==='edit') openEditor(menuFor); else deleteVm(menuFor);
+  if(b.dataset.act==='edit') openEditor(menuFor);
+  else if(b.dataset.act==='settings') openSettings(menuFor);
+  else deleteVm(menuFor);
 });
 
 // ---------- wiring ----------
@@ -1243,7 +1526,7 @@ $('#tokForm').addEventListener('submit',e=>{ e.preventDefault(); const v=$('#tok
   localStorage.setItem('ghpat',v); $('#tok').value=''; tokenBad=''; refreshTokUI(); load(); });
 $('#forget').onclick=async()=>{
   if(dirty && !await ask({title:'Disconnect and discard changes?', ok:'Disconnect', tone:'stop', body:'<p>You have unsaved changes. Disconnecting throws them away.</p>'})) return;
-  localStorage.removeItem('ghpat'); tokenBad=''; markDirty(false); refreshTokUI(); log('Disconnected. The token was removed from this browser.');
+  localStorage.removeItem('ghpat'); localStorage.removeItem(SAS_KEY); tokenBad=''; markDirty(false); refreshTokUI(); log('Disconnected. The token and storage link were removed from this browser.');
 };
 $('#reload').onclick=async()=>{
   if(dirty && !await ask({title:'Reload and discard changes?', ok:'Reload', tone:'stop', body:'<p>Reloading gets the latest config.yaml from GitHub and throws away your unsaved changes.</p>'})) return;
