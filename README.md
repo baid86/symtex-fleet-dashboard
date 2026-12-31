@@ -110,13 +110,19 @@ One-time setup, on the storage account Market Watch uses:
    `PUT`, allowed headers `*`, exposed headers `*`, max age `3600`.
 2. **Containers → agent-settings → Shared access tokens**: permissions Read, Create, Write and List
    only, HTTPS only, with an expiry date. Generate, and copy the **Blob SAS URL**.
-3. Paste it into the panel. It stays in that browser's `localStorage`; repeat per device.
+3. In the **private** fleet repo: Settings → Secrets and variables → Actions → **Variables** → New
+   repository variable, name `AGENT_SETTINGS_URL`, value the Blob SAS URL. To renew it, edit the variable.
+4. Give each operator's GitHub token **Variables: Read-only** on that repo.
 
-The link is a password for every account's trading settings. Never commit it here.
+The page reads the variable when the panel opens and keeps it in memory only. The link is a password
+for every account's trading settings: never commit it here, and don't use the variable in a workflow
+(variables, unlike secrets, are not masked in logs). Each save is conditional on the file being
+unchanged since it was opened, so a newer change is never overwritten.
 
 ## One-time token setup
 1. <https://github.com/settings/personal-access-tokens/new>
 2. Resource owner `baid86`; Repository access → **Only select repositories** → `symtex-cin-trading-vm`
 3. Permissions → Repository → **Contents: Read and write** + **Actions: Read and write** (Actions is
-   needed to trigger the provision/destroy workflows from the dashboard)
+   needed to trigger the provision/destroy workflows from the dashboard) + **Variables: Read-only**
+   (for Trading settings)
 4. Generate, copy, paste it into the dashboard.

@@ -311,7 +311,7 @@
     <ol>
       <li>Open <a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener">GitHub's new fine-grained token page</a>.</li>
       <li>Resource owner <code>baid86</code>. Repository access: <b>Only select repositories</b>, then pick <code>symtex-cin-trading-vm</code>.</li>
-      <li>Under Repository permissions, set <b>Contents</b> and <b>Actions</b> to <b>Read and write</b>.</li>
+      <li>Under Repository permissions, set <b>Contents</b> and <b>Actions</b> to <b>Read and write</b>, and <b>Variables</b> to <b>Read-only</b> (for Trading settings).</li>
       <li>Choose an expiry, generate the token, and paste it below.</li>
     </ol>
     <form class="tok-row" id="tokForm">
@@ -479,11 +479,9 @@
     <div class="ed-body">
       <p class="st-note" id="setNote" role="status"></p>
       <div id="sasBox" hidden>
-        <h3>Connect Azure storage</h3>
-        <p>Paste the access link (Blob SAS URL) for the <code>agent-settings</code> container. It needs Read, Create, Write and List. It is stored only in this browser, so never put it in this page's code.</p>
-        <label class="f" for="sasIn">Access link</label>
-        <input id="sasIn" type="password" autocomplete="off" placeholder="https://….blob.core.windows.net/agent-settings?…">
-        <p style="margin-top:12px"><button type="button" class="btn btn-go" id="sasSave">Connect storage</button></p>
+        <h3>One-time setup</h3>
+        <ol id="sasHelp"></ol>
+        <p style="margin-top:12px"><button type="button" class="btn btn-go" id="sasRetry">Try again</button></p>
       </div>
       <div id="setBody" hidden>
         <div style="margin-top:16px"><label class="f" for="setCopy">Copy settings from</label><select id="setCopy"></select>
@@ -492,7 +490,7 @@
       </div>
     </div>
     <div class="ed-foot">
-      <p><button type="button" class="btn btn-ghost btn-sm" id="sasForget" hidden>Disconnect storage</button></p>
+      <span class="grow"></span>
       <button type="button" class="btn" id="setCancel">Cancel</button>
       <button type="submit" class="btn btn-go" id="setSave" disabled>Save settings</button>
     </div>
@@ -1234,9 +1232,35 @@ async function deleteVm(i){
 // Market Watch pushes that file to the VM's app when the app connects, then, from
 // about 5 minutes on, writes the app's live settings back over it. So a file can
 // only usefully be edited while the VM is NOT running.
-// Access is a container SAS link kept in localStorage, like the GitHub token.
-const SAS_KEY='azsettings';
-const sasUrl = () => { try{ return new URL(localStorage.getItem(SAS_KEY)); }catch{ return null; } };
+// Access is a container SAS link kept as an Actions variable in the private fleet
+// repo and read with the GitHub token. It is held in memory only: never stored in
+// the browser, shown, or logged.
+const SAS_VAR='AGENT_SETTINGS_URL';
+let sas=null;
+const setupErr = (msg,kind) => Object.assign(Error(msg),{kind});
+async function loadSas(){
+  sas=null; let r;
+  try{ r=await fetch(`${GH}/actions/variables/${SAS_VAR}`,{headers:H(),cache:'no-store'}); }
+  catch{ throw Error('Could not reach GitHub. Check your connection, then try again.'); }
+  if(r.status===401) throw Error('GitHub rejected your token. Reload the page and paste a new one.');
+  if(r.status===403) throw setupErr("Your GitHub token isn't allowed to read variables, or GitHub is limiting requests.",'perm');
+  if(r.status===404) throw setupErr(`The variable ${SAS_VAR} was not found in the fleet repository.`,'var');
+  if(!r.ok) throw Error('GitHub could not read the storage link ('+r.status+').');
+  try{ sas=parseSas(String((await r.json()).value||'')); }
+  catch(e){ throw setupErr(`The storage link in ${SAS_VAR} can't be used. ${e.message}`,'link'); }
+}
+const REPO_URL=`https://github.com/${REPO}`;
+const SETUP = {
+  perm:[`Open <a href="https://github.com/settings/personal-access-tokens" target="_blank" rel="noopener">your fine-grained tokens</a> and edit the one this page uses.`,
+        'Under Repository permissions, set <b>Variables</b> to <b>Read-only</b> and save. The token itself stays the same.'],
+  link:['In the Azure portal, open the storage account, then <b>Containers</b>, <b>agent-settings</b>, <b>Shared access tokens</b>.',
+        'Tick Read, Create, Write and List, set an expiry date, generate, and copy the <b>Blob SAS URL</b>.',
+        `Open the <a href="${REPO_URL}/settings/variables/actions" target="_blank" rel="noopener">fleet repository's variables</a> and save it as <code>${SAS_VAR}</code>.`],
+};
+function showSetup(kind){
+  const steps = kind==='perm' ? SETUP.perm : kind ? SETUP.link : null;
+  $('#sasBox').hidden=!steps; if(steps) $('#sasHelp').innerHTML=steps.map(x=>`<li>${x}</li>`).join('');
+}
 function parseSas(text){
   let u; try{ u=new URL(text.trim()); }catch{ throw Error("That isn't a link. Paste the whole Blob SAS URL."); }
   const local=['127.0.0.1','localhost'].includes(u.hostname);
@@ -1250,11 +1274,11 @@ function parseSas(text){
   return u;
 }
 async function az(name, opt={}, query=''){
-  const u=sasUrl(); if(!u) throw Error('Azure storage is not connected.');
+  const u=sas; if(!u) throw setupErr('Azure storage is not connected.','link');
   const url=u.origin+u.pathname.replace(/\/+$/,'')+(name?'/'+encodeURIComponent(name):'')+u.search+query;
   let res; try{ res=await fetch(url,{cache:'no-store',...opt}); }
   catch{ throw Error('Could not reach Azure storage. Check your connection, and that the storage account allows this site (CORS).'); }
-  if(res.status===403 || res.status===401) throw Error('Azure refused the access link. It may have expired or lack a permission.');
+  if(res.status===403 || res.status===401) throw setupErr('Azure refused the storage link. It may have expired, been revoked or lack a permission.','link');
   return res;
 }
 async function listSettings(){
@@ -1360,11 +1384,11 @@ async function openSettings(i){
   const it=vmsNode.items[i], seq=++setSeq, a=accountOf(it); cur=null;
   $('#setTitle').textContent='Settings for '+(fld(it,'name')||'VM');
   $('#setBody').hidden=true; $('#setSave').disabled=true;
-  $('#sasBox').hidden=!!sasUrl(); $('#sasForget').hidden=!sasUrl();
+  showSetup(null);
   $('#setDlg').dataset.i=i; if(!$('#setDlg').open) $('#setDlg').showModal();
-  if(!sasUrl()) return note('Azure storage is not connected in this browser yet.');
   note('Loading saved settings…');
   try{
+    await loadSas(); if(seq!==setSeq) return;
     if(!a.login) throw Error('This VM has no login. Add it with Edit first.');
     files=await listSettings();
     const f=findFile(files,a);
@@ -1384,12 +1408,14 @@ async function openSettings(i){
     $('#setBody').hidden=false; $('#setFields').innerHTML='';
     if(cur.form) drawFields(cur.form,a.broker==='mt5');
     showState();
-  }catch(e){ if(seq===setSeq){ note(e.message,true); $('#sasBox').hidden=!/access link|not connected/.test(e.message); } }
+  }catch(e){ if(seq===setSeq){ note(e.message,true); showSetup(e.kind); } }
 }
 function showState(){
+  const end=sas&&sas.searchParams.get('se'), days=end?Math.floor((new Date(end)-Date.now())/864e5):99;
+  const soon=days<14?` The Azure storage link expires in ${plural(days,'day')}, so replace it soon.`:'';
   const busy=busyWhy(cur.it), saved=cur.rec.updated_at?`Last saved ${ago(cur.rec.updated_at)}. `:'';
   if(busy) note(busy,true);
-  else note(cur.form ? saved+'Changes apply when this VM next starts and connects to Market Watch.' : 'No saved settings for this account yet.');
+  else note((cur.form ? saved+'Changes apply when this VM next starts and connects to Market Watch.' : 'No saved settings for this account yet.')+soon);
   $('#setSave').disabled=!!busy||!cur.form;
 }
 // Not carried from one account to another: the Kite login, symbol names and symbol
@@ -1403,7 +1429,7 @@ async function copyFrom(name){
     for(const k of ['kite_user_id','symbol_map','symbol_map_broker','pyramid_gap_default_seconds','hidden_from_non_admins']) delete s[k];
     if(f.broker!==c.a.broker || f.server!==c.a.server){ delete s.mt5_symbol_suffix_style; if(c.base&&c.base.mt5_symbol_suffix_style!=null) s.mt5_symbol_suffix_style=c.base.mt5_symbol_suffix_style; }
     c.form=s; drawFields(s,c.a.broker==='mt5'); showState();
-  }catch(e){ if(cur===c) note(e.message,true); }
+  }catch(e){ if(cur===c){ note(e.message,true); showSetup(e.kind); } }
 }
 // Form -> settings: only fields whose text changed are rewritten, so everything the
 // form doesn't show (or rounds) is carried over untouched.
@@ -1453,7 +1479,7 @@ async function saveSettings(e){
     if(res.status===412||res.status===409) throw Error('Someone else changed these settings since you opened them. Close this panel and open it again.');
     if(!res.ok) throw Error('Azure did not save the settings ('+res.status+').');
     $('#setDlg').close(); log(`Settings for ${esc(name)} are saved. They apply when the VM next starts.`,'ok');
-  }catch(err){ if(cur===c){ note(err.message,true); $('#setSave').disabled=!!busyWhy(c.it); } }
+  }catch(err){ if(cur===c){ note(err.message,true); showSetup(err.kind); $('#setSave').disabled=!!busyWhy(c.it); } }
 }
 $('#setForm').addEventListener('submit',saveSettings);
 $('#setCopy').addEventListener('change',e=>copyFrom(e.target.value));
@@ -1462,13 +1488,8 @@ $('#setFields').addEventListener('click',e=>{
   else if(e.target.closest('[data-unstage]')) e.target.closest('.stage').remove();
 });
 $('#setClose').onclick=$('#setCancel').onclick=()=>$('#setDlg').close();
-$('#setDlg').addEventListener('close',()=>{ setSeq++; cur=null; $('#sasIn').value=''; });
-$('#sasIn').addEventListener('keydown',e=>{ if(e.key==='Enter'){ e.preventDefault(); $('#sasSave').click(); } });
-$('#sasSave').onclick=()=>{
-  try{ const u=parseSas($('#sasIn').value); localStorage.setItem(SAS_KEY,u.href); $('#sasIn').value=''; openSettings(+$('#setDlg').dataset.i); }
-  catch(e){ note(e.message,true); }
-};
-$('#sasForget').onclick=()=>{ localStorage.removeItem(SAS_KEY); openSettings(+$('#setDlg').dataset.i); };
+$('#setDlg').addEventListener('close',()=>{ setSeq++; cur=null; sas=null; });
+$('#sasRetry').onclick=()=>openSettings(+$('#setDlg').dataset.i);
 
 // ---------- row menu ----------
 let menuFor=null, menuClosedAt=0;
@@ -1526,7 +1547,7 @@ $('#tokForm').addEventListener('submit',e=>{ e.preventDefault(); const v=$('#tok
   localStorage.setItem('ghpat',v); $('#tok').value=''; tokenBad=''; refreshTokUI(); load(); });
 $('#forget').onclick=async()=>{
   if(dirty && !await ask({title:'Disconnect and discard changes?', ok:'Disconnect', tone:'stop', body:'<p>You have unsaved changes. Disconnecting throws them away.</p>'})) return;
-  localStorage.removeItem('ghpat'); localStorage.removeItem(SAS_KEY); tokenBad=''; markDirty(false); refreshTokUI(); log('Disconnected. The token and storage link were removed from this browser.');
+  localStorage.removeItem('ghpat'); tokenBad=''; markDirty(false); refreshTokUI(); log('Disconnected. The token was removed from this browser.');
 };
 $('#reload').onclick=async()=>{
   if(dirty && !await ask({title:'Reload and discard changes?', ok:'Reload', tone:'stop', body:'<p>Reloading gets the latest config.yaml from GitHub and throws away your unsaved changes.</p>'})) return;
